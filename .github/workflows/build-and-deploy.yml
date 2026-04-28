@@ -1,0 +1,283 @@
+name: Nolbir storefront build & deploy
+
+# Reusable workflow consumed by customer repos as:
+#
+#   uses: nolbir-io/storefront-build/.github/workflows/build-and-deploy.yml@v1
+#
+# See ADR 0002 § Phase 3 for the design rationale. Customer-facing docs:
+# README.customer.md.
+
+on:
+  workflow_call:
+    inputs:
+      branch:
+        description: "Branch to track. Default: main."
+        required: false
+        type: string
+        default: main
+      dockerfile:
+        description: "Path to a Dockerfile inside the customer's repo. Empty → use our default."
+        required: false
+        type: string
+        default: ""
+      build_args:
+        description: "JSON object of build args, e.g. '{\"FOO\":\"bar\"}'. Empty → none."
+        required: false
+        type: string
+        default: ""
+      control_plane_url:
+        description: "Control-plane base URL. Defaults to the production platform."
+        required: false
+        type: string
+        default: "https://control-plane.nolbir.io"
+      max_image_size_bytes:
+        description: "Reject images larger than this. Default 2 GiB."
+        required: false
+        type: string
+        default: "2147483648"
+    secrets:
+      NOLBIR_DEVOPS_API_KEY:
+        description: "Per-tenant deploy token issued by `nolbir storefront connect`."
+        required: true
+      NOLBIR_GHCR_TOKEN:
+        description: "Org-shared GHCR write token. Get the value from your Nolbir contact."
+        required: true
+
+permissions:
+  contents: read
+  id-token: write # mint OIDC tokens (audience = control plane URL)
+  packages: write # not strictly needed (we auth with NOLBIR_GHCR_TOKEN), kept for clarity
+
+jobs:
+  deploy:
+    name: Build and deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout customer repo
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 1
+
+      # Reusable workflows don't expose their own repo's files to the
+      # running steps — only the workflow YAML itself is materialized.
+      # If we need the default Dockerfile, fetch the storefront-build
+      # repo at the same ref the customer pinned to (e.g. @v1, @v1.0.0).
+      # github.workflow_ref looks like:
+      #   nolbir-io/storefront-build/.github/workflows/build-and-deploy.yml@v1
+      - name: Resolve reusable-workflow ref
+        id: wfref
+        run: |
+          set -euo pipefail
+          REF="${{ github.workflow_ref }}"
+          REF="${REF##*@}"
+          if [[ -z "$REF" ]]; then REF="v1"; fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout storefront-build assets
+        uses: actions/checkout@v4
+        with:
+          repository: nolbir-io/storefront-build
+          ref: ${{ steps.wfref.outputs.ref }}
+          path: .nolbir-build
+
+      # The bearer token is `ndv_<slug>_<32hex>`. Every other step needs
+      # the slug, so we extract it once and export.
+      - name: Parse tenant slug from token
+        id: slug
+        env:
+          NOLBIR_DEVOPS_API_KEY: ${{ secrets.NOLBIR_DEVOPS_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$NOLBIR_DEVOPS_API_KEY" =~ ^ndv_([a-z0-9-]{1,32})_[0-9a-f]{32}$ ]]; then
+            echo "::error::NOLBIR_DEVOPS_API_KEY is not in the expected ndv_<slug>_<hex> format"
+            exit 1
+          fi
+          SLUG="${BASH_REMATCH[1]}"
+          echo "slug=$SLUG" >> "$GITHUB_OUTPUT"
+          # Mask the slug just in case it ever doubles as something sensitive
+          # in customer logs. (It's also the public subdomain, so this is
+          # mostly belt-and-braces.)
+          echo "::add-mask::$SLUG"
+
+      # If the customer's repo has no Dockerfile (and they didn't pass an
+      # explicit `dockerfile` input), use ours. We download it from this
+      # workflow's repo at the same ref the workflow was called with.
+      - name: Resolve Dockerfile
+        id: df
+        run: |
+          set -euo pipefail
+          INPUT="${{ inputs.dockerfile }}"
+          if [[ -n "$INPUT" ]]; then
+            if [[ ! -f "$INPUT" ]]; then
+              echo "::error::dockerfile input '$INPUT' not found in checkout"
+              exit 1
+            fi
+            echo "path=$INPUT" >> "$GITHUB_OUTPUT"
+            echo "::notice::Using customer-supplied Dockerfile at $INPUT"
+            exit 0
+          fi
+          if [[ -f Dockerfile ]]; then
+            echo "path=Dockerfile" >> "$GITHUB_OUTPUT"
+            echo "::notice::Using customer Dockerfile at ./Dockerfile"
+            exit 0
+          fi
+          # Neither — copy our default Dockerfile + entrypoint from the
+          # storefront-build checkout (we cloned the repo to .nolbir-build
+          # earlier at the same ref the customer pinned to).
+          mkdir -p .nolbir
+          cp .nolbir-build/default-dockerfile/Dockerfile .nolbir/Dockerfile
+          cp .nolbir-build/default-dockerfile/docker-entrypoint.sh .nolbir/docker-entrypoint.sh
+          chmod +x .nolbir/docker-entrypoint.sh
+          # Build context is the customer's checkout; the entrypoint needs
+          # to be in the build context for COPY to find it.
+          cp .nolbir/docker-entrypoint.sh ./docker-entrypoint.sh
+          echo "path=.nolbir/Dockerfile" >> "$GITHUB_OUTPUT"
+          echo "::notice::No Dockerfile found in customer repo — using nolbir-io/storefront-build default"
+
+      # NEXT_PUBLIC_* values must be PLACEHOLDERS at build time and get
+      # substituted at container start (gotcha B4). If anything in the
+      # customer's CI env starts with NEXT_PUBLIC_, scrub it before build.
+      - name: Strip NEXT_PUBLIC_* env vars
+        run: |
+          set -euo pipefail
+          while IFS='=' read -r name _; do
+            case "$name" in
+              NEXT_PUBLIC_*)
+                echo "stripping $name from build env"
+                unset "$name" || true
+                ;;
+            esac
+          done < <(env)
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          # The customer's GitHub login. The org-shared token is the secret.
+          username: nolbir-bot
+          password: ${{ secrets.NOLBIR_GHCR_TOKEN }}
+
+      - name: Compute image tag
+        id: tag
+        run: |
+          set -euo pipefail
+          SHA="${GITHUB_SHA::12}"
+          IMAGE="ghcr.io/nolbir-io/storefront-${{ steps.slug.outputs.slug }}:$SHA"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      # Build to a local tar so we can size-cap before pushing (gotcha E4).
+      - name: Build image (linux/amd64, no push yet)
+        id: build
+        env:
+          BUILD_ARGS_JSON: ${{ inputs.build_args }}
+        run: |
+          set -euo pipefail
+          ARGS=()
+          if [[ -n "$BUILD_ARGS_JSON" && "$BUILD_ARGS_JSON" != "{}" ]]; then
+            # JSON {"K":"v"} → --build-arg K=v ...
+            while IFS=$'\t' read -r k v; do
+              ARGS+=(--build-arg "$k=$v")
+            done < <(echo "$BUILD_ARGS_JSON" | jq -r 'to_entries[] | [.key, .value] | @tsv')
+          fi
+          docker buildx build \
+            --platform linux/amd64 \
+            -f "${{ steps.df.outputs.path }}" \
+            -t "${{ steps.tag.outputs.image }}" \
+            "${ARGS[@]}" \
+            --output type=docker \
+            .
+          BYTES=$(docker image inspect "${{ steps.tag.outputs.image }}" --format='{{.Size}}')
+          echo "bytes=$BYTES" >> "$GITHUB_OUTPUT"
+          echo "::notice::Image size: $((BYTES / 1024 / 1024)) MiB"
+
+      - name: Enforce image size cap
+        env:
+          BYTES: ${{ steps.build.outputs.bytes }}
+          MAX: ${{ inputs.max_image_size_bytes }}
+        run: |
+          set -euo pipefail
+          if (( BYTES > MAX )); then
+            echo "::error::Image is $((BYTES / 1024 / 1024)) MiB, exceeds cap of $((MAX / 1024 / 1024)) MiB"
+            exit 1
+          fi
+
+      - name: Push to GHCR
+        run: docker push "${{ steps.tag.outputs.image }}"
+
+      - name: Mint OIDC token
+        id: oidc
+        env:
+          AUDIENCE: ${{ inputs.control_plane_url }}
+        run: |
+          set -euo pipefail
+          # GitHub Actions exposes a helper endpoint to mint OIDC tokens.
+          TOKEN=$(curl -fsSL -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                       "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | jq -r .value)
+          if [[ -z "$TOKEN" || "$TOKEN" == "null" ]]; then
+            echo "::error::Failed to mint OIDC token"
+            exit 1
+          fi
+          echo "::add-mask::$TOKEN"
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+
+      - name: Generate per-deploy nonce
+        id: nonce
+        run: |
+          set -euo pipefail
+          NONCE=$(openssl rand -base64 24 | tr -d '\n')
+          echo "value=$NONCE" >> "$GITHUB_OUTPUT"
+
+      - name: POST /api/v2/storefront/deploy
+        env:
+          BEARER: ${{ secrets.NOLBIR_DEVOPS_API_KEY }}
+          OIDC: ${{ steps.oidc.outputs.token }}
+          IMAGE: ${{ steps.tag.outputs.image }}
+          SLUG: ${{ steps.slug.outputs.slug }}
+          NONCE: ${{ steps.nonce.outputs.value }}
+          URL: ${{ inputs.control_plane_url }}
+          CHECK_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          BODY=$(jq -n \
+            --arg tenant "$SLUG" \
+            --arg image "$IMAGE" \
+            --arg nonce "$NONCE" \
+            --arg check "$CHECK_URL" \
+            '{tenant:$tenant, image:$image, nonce:$nonce, github_check_url:$check}')
+          # Up to 3 retries with exponential backoff for transient control-plane outages (OP4).
+          for attempt in 1 2 3; do
+            HTTP=$(curl -sS -o /tmp/deploy.body -w '%{http_code}' \
+              -X POST "$URL/api/v2/storefront/deploy" \
+              -H "authorization: Bearer $BEARER" \
+              -H "x-github-oidc: $OIDC" \
+              -H "content-type: application/json" \
+              -d "$BODY") || HTTP="000"
+            if [[ "$HTTP" =~ ^(200|409)$ ]]; then
+              break
+            fi
+            if (( attempt < 3 )); then
+              sleep $(( 2 ** attempt ))
+            fi
+          done
+          echo "Control plane responded $HTTP:"
+          cat /tmp/deploy.body
+          echo
+          if [[ "$HTTP" != "200" && "$HTTP" != "409" ]]; then
+            echo "::error::Deploy failed with HTTP $HTTP"
+            exit 1
+          fi
+          # 409 with our original deploy_id is a successful idempotent retry —
+          # surface it as success so the GitHub Check turns green.
+          STATUS=$(jq -r '.status // empty' < /tmp/deploy.body)
+          if [[ "$STATUS" == "failed" ]]; then
+            ERR=$(jq -r '.error // "(no detail)"' < /tmp/deploy.body)
+            echo "::error::Deploy reported failure: $ERR"
+            exit 1
+          fi
+          echo "::notice::Deploy ${STATUS:-accepted} for $SLUG → $IMAGE"
