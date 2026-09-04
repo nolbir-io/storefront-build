@@ -29,7 +29,14 @@ on:
         description: "Control-plane base URL. Defaults to the production platform."
         required: false
         type: string
-        default: "https://control-plane.nolbir.io"
+        # nolbir.io was never actually registered/managed in the platform's
+        # Cloudflare account (verified via the zones API — only nolbir.market,
+        # kiddypop.uz, mamurify.com, own.uz, proecom.shop exist there) —
+        # the .io default was a placeholder that was never reconciled with
+        # reality, so it could never have resolved for any customer.
+        # .market is what every other real platform host actually uses
+        # (core.nolbir.market, ops.nolbir.market, every tenant's own domain).
+        default: "https://control-plane.nolbir.market"
       max_image_size_bytes:
         description: "Reject images larger than this. Default 2 GiB."
         required: false
